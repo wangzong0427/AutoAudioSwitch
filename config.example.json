@@ -1,0 +1,10 @@
+{
+  "enabled": false,
+  "desktop_device": null,
+  "desktop_mic": null,
+  "enter_ms": 200,
+  "leave_ms": 800,
+  "rules": [{"process":"cs2.exe","device":null,"mic":null}],
+  "hidden": [],
+  "names": {}
+}

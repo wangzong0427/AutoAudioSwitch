@@ -1,0 +1,9 @@
+/target/
+/config.json
+/prototypes/
+/dist/
+/docs/
+*.exe
+*.tmp
+.env
+.env.*
