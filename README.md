@@ -4,7 +4,7 @@ Windows x64 托盘工具，用 Rust、Win32、Direct2D 和 DirectWrite 实现。
 
 ## 第一次使用
 
-1. 按下方步骤构建后，将 `target/release/auto-audio-switch.exe` 放在有写权限的固定目录，双击启动。第一次运行会打开设置，自动切换默认关闭。
+1. 从 [GitHub Releases](https://github.com/wangzong0427/AutoAudioSwitch/releases/latest) 下载 `AutoAudioSwitch.exe`，放在有写权限的固定目录，双击启动。第一次运行会打开设置，自动切换默认关闭。
 2. 选择「默认输出」和「默认麦克风」。当前台应用没有匹配的规则时，程序使用这两个选项。
 3. 预置的 `cs2.exe` 规则中，点击耳机旁的选择框选游戏输出。再选择麦克风，或保留「不切换」。两个方向独立处理。「不切换」表示保持当前设备，离开应用后由新规则决定。若想始终保留手动选择的麦克风，桌面和游戏两处都选「不切换」。
 4. 开启「自动切换」。设置更改会自动写入 EXE 同目录的 `config.json`。关闭设置窗口后程序仍在托盘运行。再次启动同一个程序会打开设置。
@@ -42,6 +42,10 @@ cargo build --locked --release
 ```
 
 测试需要 Windows Audio 服务。测试枚举真实端点和通知接口，模拟默认设备写入，检查规则、延迟取消、消息分发和两种缩放下的界面渲染。测试不会主动修改系统默认设备。设置环境变量 AAS_PREVIEW=1 后运行测试，会在 target 下保存示例 BMP。
+
+## 自动发布
+
+先将 `Cargo.toml` 和 `Cargo.lock` 的版本更新并提交，再推送对应版本标签，例如 `git tag v0.1.0` 和 `git push origin v0.1.0`。GitHub Actions 在 Windows x64 构建、测试后发布 EXE 和 SHA-256 校验文件。标签必须与包版本一致。普通分支推送不会发布，在 Actions 页面手动选择分支运行可验证构建。云端跳过依赖 Windows 音频服务的端点测试，本地仍运行完整测试。
 
 ## 实机验收
 
