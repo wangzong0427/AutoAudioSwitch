@@ -66,7 +66,7 @@ pub fn browse(owner: HWND) -> Option<String> {
     };
     unsafe { (GetOpenFileNameW(&mut dlg) != 0).then(|| text(&file)) }
 }
-pub fn apps() -> Vec<String> {
+pub fn apps(parent: Option<u32>) -> Vec<String> {
     let mut names = vec![];
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -79,6 +79,7 @@ pub fn apps() -> Vec<String> {
             while ok != 0 {
                 let name = text(&entry.szExeFile);
                 if entry.th32ProcessID != std::process::id()
+                    && Some(entry.th32ProcessID) != parent
                     && name.to_lowercase().ends_with(".exe")
                 {
                     names.push(name);

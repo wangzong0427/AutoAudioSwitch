@@ -10,7 +10,7 @@ pub enum Foreground {
     Unavailable,
 }
 
-pub fn foreground() -> Foreground {
+pub fn foreground(panel_pid: Option<u32>) -> Foreground {
     unsafe {
         let mut pid = 0;
         let hwnd = GetForegroundWindow();
@@ -30,6 +30,15 @@ pub fn foreground() -> Foreground {
             return Foreground::Ignore;
         }
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if Some(pid) == panel_pid {
+            // Quick menus preserve the previous app. Settings behave like the desktop.
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            return if ex & WS_EX_TOOLWINDOW.0 != 0 {
+                Foreground::Ignore
+            } else {
+                Foreground::App("AutoAudioSwitch.settings".into())
+            };
+        }
         if pid == std::process::id() {
             return Foreground::Ignore;
         }

@@ -1,4 +1,5 @@
 mod draw;
+mod panel;
 mod runtime;
 mod system;
 mod view;
@@ -93,6 +94,7 @@ impl AudioIssues {
     }
 }
 struct App {
+    link: panel::Link,
     host: HWND,
     win: HWND,
     taskbar: u32,
@@ -118,6 +120,7 @@ struct App {
 impl App {
     fn new(host: HWND, cfg: Config) -> Self {
         Self {
+            link: panel::Link::default(),
             host,
             win: null_mut(),
             taskbar: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
@@ -215,14 +218,10 @@ impl App {
         }
     }
     fn focus(&mut self) {
-        if !self.win.is_null() && !self.popup() && unsafe { GetForegroundWindow() } == self.win {
-            if self.session.focus("AutoAudioSwitch.settings".into()) {
-                self.schedule();
-                self.update();
-            }
+        if self.link.is_panel() {
             return;
         }
-        self.observe(monitor::foreground());
+        self.observe(monitor::foreground(self.link.child_pid()));
     }
     fn observe(&mut self, foreground: monitor::Foreground) {
         let changed = match foreground {
@@ -236,7 +235,10 @@ impl App {
         }
     }
     fn update(&self) {
-        self.tray(NIM_MODIFY);
+        if !self.link.is_panel() {
+            self.tray(NIM_MODIFY);
+            self.send_status();
+        }
         if !self.win.is_null() {
             unsafe {
                 InvalidateRect(self.win, null(), 0);
@@ -295,7 +297,7 @@ impl App {
             }
             REFRESH => {
                 self.refresh();
-                if self.hardware {
+                if self.hardware && !self.link.is_panel() {
                     self.hardware = false;
                     if let Some(p) = self.session.requested(&self.cfg) {
                         for (k, id) in p.ids.iter().enumerate() {
@@ -322,6 +324,7 @@ impl App {
                 }
             }
             VERIFY => {
+                self.check_panel();
                 if self.watch.is_none() {
                     self.watch = audio::Watch::new(self.host as usize).ok();
                     self.refresh();
@@ -342,20 +345,17 @@ impl App {
         let old = self.cfg.clone();
         let mut reroute = true;
         match a {
-            Close => {
+            Close | Minimize => {
                 self.close();
                 return;
             }
             Exit => {
+                if self.link.is_panel() {
+                    self.notify_exit();
+                }
                 self.close();
                 unsafe {
                     PostQuitMessage(0);
-                }
-                return;
-            }
-            Minimize => {
-                unsafe {
-                    ShowWindow(self.win, SW_MINIMIZE);
                 }
                 return;
             }
@@ -438,7 +438,7 @@ impl App {
                 return;
             }
             Apps => {
-                self.apps = system::apps();
+                self.apps = system::apps(self.link.parent_pid());
                 self.open(Page::Apps);
                 return;
             }
@@ -510,6 +510,13 @@ impl App {
                 }
             }
             Manual(k, id) => {
+                if self.link.is_panel() {
+                    if !self.request_manual(k, &id) {
+                        system::error("后台未能完成设备切换，请重试。");
+                    }
+                    self.close();
+                    return;
+                }
                 self.close();
                 match audio::switch(k, &id) {
                     Ok(()) => {
@@ -519,7 +526,6 @@ impl App {
                     }
                     Err(e) => {
                         self.issues.failed[k] = Some(e.code());
-                        system::error(&format!("切换失败 · {}", e.code()));
                     }
                 }
                 self.refresh();
@@ -531,9 +537,8 @@ impl App {
             self.cfg = old;
             self.rule = self.rule.min(self.cfg.rules.len().saturating_sub(1));
             system::error(&format!("无法保存配置，已撤销更改。\n{e}"));
-        } else if reroute {
-            self.session.manual = [false; 2];
-            self.schedule();
+        } else if self.link.is_panel() {
+            self.notify_config(reroute);
         }
         self.update();
     }

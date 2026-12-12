@@ -29,6 +29,14 @@ impl App {
         matches!(self.page, Page::Quick | Page::Menu)
     }
     pub(super) fn close(&mut self) {
+        self.destroy_view();
+        if self.link.is_panel() {
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
+    }
+    fn destroy_view(&mut self) {
         if !self.win.is_null() {
             unsafe {
                 DestroyWindow(self.win);
@@ -113,16 +121,16 @@ impl App {
         }
     }
     pub(super) fn open(&mut self, page: Page) {
+        if !self.link.is_panel() {
+            self.show_panel(page);
+            return;
+        }
         let pop = matches!(page, Page::Quick | Page::Menu);
         if self.popup() || pop {
-            self.close();
+            self.destroy_view();
         }
         self.page = page;
         self.scroll = 0;
-        if page == Page::Main && self.session.focus("AutoAudioSwitch.settings".into()) {
-            self.schedule();
-            self.update();
-        }
         self.refresh();
         if pop {
             for k in 0..2 {
@@ -135,6 +143,7 @@ impl App {
                     Ok(c) => c,
                     Err(e) => {
                         system::error(&e.to_string());
+                        self.close();
                         return;
                     }
                 };
@@ -158,6 +167,7 @@ impl App {
                 );
                 if self.win.is_null() {
                     system::error("无法创建设置窗口");
+                    self.close();
                     return;
                 }
                 self.canvas = Some(canvas);
@@ -244,7 +254,13 @@ impl App {
     fn dispatch(&mut self, h: HWND, msg: u32, wp: usize, lp: isize) -> Option<isize> {
         unsafe {
             if h == self.host {
-                if msg == self.taskbar && msg != 0 {
+                if let Some(result) = self.panel_message(msg, wp, lp) {
+                    return Some(result);
+                }
+                if self.link.is_panel() && !matches!(msg, WM_CLOSE | BLUR | AUDIO | WM_TIMER) {
+                    return None;
+                }
+                if msg == self.taskbar && msg != 0 && !self.link.is_panel() {
                     if !self.tray(NIM_ADD) {
                         self.timer(RETRY, 2000);
                     }
@@ -270,7 +286,7 @@ impl App {
                         }
                         _ => {}
                     },
-                    WM_TIMER => self.tick(wp),
+                    WM_TIMER if !self.link.is_panel() || wp == REFRESH => self.tick(wp),
                     FOCUS => self.focus(),
                     AUDIO => {
                         self.hardware |= wp != 0;
@@ -285,6 +301,7 @@ impl App {
                             self.close();
                         }
                     }
+                    WM_CLOSE if self.link.is_panel() => self.close(),
                     WM_CLOSE => self.act(Action::Exit),
                     _ => return None,
                 }
@@ -298,13 +315,8 @@ impl App {
                 WM_PAINT => self.paint(),
                 WM_ERASEBKGND => return Some(1),
                 WM_CLOSE => self.close(),
-                WM_ACTIVATE if wp & 0xffff != 0 && !self.popup() => {
-                    if self.session.focus("AutoAudioSwitch.settings".into()) {
-                        self.schedule();
-                        self.update();
-                    }
-                    return None;
-                }
+                WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_MINIMIZE => self.close(),
+                WM_SIZE if wp as u32 == SIZE_MINIMIZED => self.close(),
                 WM_ACTIVATE if wp & 0xffff == 0 && self.popup() => {
                     PostMessageW(self.host, BLUR, h as usize, 0);
                 }
@@ -380,11 +392,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: usize, lp: isize) -> isize
 pub fn run() -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let mutex = CreateMutexW(null(), 0, w!("Local\\AutoAudioSwitch.Instance"));
-        if mutex.is_null() {
+        let link = panel::Link::from_args()?;
+        let is_panel = link.is_panel();
+        let mutex = if is_panel {
+            null_mut()
+        } else {
+            CreateMutexW(null(), 0, w!("Local\\AutoAudioSwitch.Instance"))
+        };
+        if !is_panel && mutex.is_null() {
             return Err(Error::from_win32());
         }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        if !is_panel && GetLastError() == ERROR_ALREADY_EXISTS {
             let h = FindWindowW(HOST, null());
             if !h.is_null() {
                 PostMessageW(h, OPEN, 0, 0);
@@ -401,7 +419,11 @@ pub fn run() -> Result<()> {
         };
         let first = !crate::config::path().is_ok_and(|p| p.exists());
         let instance = GetModuleHandleW(null());
-        for name in [HOST, PANEL_CLASS] {
+        let host_class = if is_panel { panel::UI_HOST } else { HOST };
+        for name in [host_class, PANEL_CLASS] {
+            if name == PANEL_CLASS && !is_panel {
+                continue;
+            }
             let class = WNDCLASSW {
                 hInstance: instance,
                 lpszClassName: name,
@@ -416,8 +438,8 @@ pub fn run() -> Result<()> {
         }
         let host = CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            HOST,
-            HOST,
+            host_class,
+            host_class,
             0,
             0,
             0,
@@ -432,24 +454,33 @@ pub fn run() -> Result<()> {
             return Err(Error::from_win32());
         }
         OWNER.set(host);
-        let hook = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            null_mut(),
-            Some(foreground),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
+        let hook = if is_panel {
+            null_mut()
+        } else {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
         let mut app = App::new(host, config);
-        if !app.tray(NIM_ADD) {
-            app.timer(RETRY, 2000);
+        app.link = link;
+        if is_panel {
+            app.start_panel();
+        } else {
+            if !app.tray(NIM_ADD) {
+                app.timer(RETRY, 2000);
+            }
+            app.check_ms = if hook.is_null() { 300 } else { 5000 };
+            app.focus();
+            app.timer(VERIFY, app.check_ms);
         }
-        app.check_ms = if hook.is_null() { 300 } else { 5000 };
-        app.focus();
-        app.timer(VERIFY, app.check_ms);
         STATE.with(|s| *s.borrow_mut() = Some(app));
-        if first || std::env::args_os().any(|s| s == "--settings") {
+        if !is_panel && (first || std::env::args_os().any(|s| s == "--settings")) {
             PostMessageW(host, OPEN, 0, 0);
         }
         let mut msg = MSG::default();
@@ -461,12 +492,17 @@ pub fn run() -> Result<()> {
             UnhookWinEvent(hook);
         }
         STATE.with(|s| {
-            if let Some(app) = s.borrow_mut().take() {
-                app.tray(NIM_DELETE);
+            if let Some(mut app) = s.borrow_mut().take() {
+                app.stop_panel();
+                if !is_panel {
+                    app.tray(NIM_DELETE);
+                }
             }
         });
         DestroyWindow(host);
-        CloseHandle(mutex);
+        if !mutex.is_null() {
+            CloseHandle(mutex);
+        }
     }
     Ok(())
 }
