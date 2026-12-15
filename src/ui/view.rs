@@ -51,7 +51,7 @@ impl App {
         let mut label = "不切换".to_string();
         let mut missing = false;
         if let Some(id) = &ids[k] {
-            if let Some(d) = self.audio.find(k, id) {
+            if let Some(d) = self.audio.find(k, self.audio.target_id(k, id)) {
                 label = d.name.clone();
             } else {
                 missing = true;
@@ -202,7 +202,12 @@ impl App {
             let start = self.scroll.min(list.len().saturating_sub(ROWS));
             for (i, (label, action)) in list.iter().skip(start).take(ROWS).enumerate() {
                 let checked = match (&self.page, action) {
-                    (Page::Pick(idx, k), Select(id)) => self.cfg.targets(*idx)[*k] == *id,
+                    (Page::Pick(idx, k), Select(id)) => {
+                        self.cfg.targets(*idx)[*k]
+                            .as_deref()
+                            .map(|saved| self.audio.target_id(*k, saved))
+                            == id.as_deref()
+                    }
                     (_, Visibility(id)) => !self.cfg.hidden.contains(id),
                     _ => false,
                 };

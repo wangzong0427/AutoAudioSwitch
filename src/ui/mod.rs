@@ -74,20 +74,51 @@ enum Action {
 #[derive(Default)]
 struct AudioIssues {
     read_failed: bool,
-    missing: [bool; 2],
+    // Only automatic requests are retried. A failed manual selection is
+    // reported via failed[] without scheduling a switch to a different device.
+    pending: [bool; 2],
     failed: [Option<windows::core::HRESULT>; 2],
 }
 impl AudioIssues {
+    fn route(
+        &mut self,
+        audio: &Audio,
+        ids: [Option<String>; 2],
+        retry_only: bool,
+        mut switch: impl FnMut(usize, &str) -> Result<()>,
+    ) -> bool {
+        let mut attempted = false;
+        for (k, id) in ids.iter().enumerate() {
+            let Some(id) = id else { continue };
+            if self.read_failed {
+                if !retry_only {
+                    self.pending[k] = true;
+                }
+                continue;
+            }
+            let target = audio.target_id(k, id);
+            if audio.find(k, target).is_none() {
+                self.pending[k] = true;
+                self.failed[k] = None;
+            } else if !retry_only || self.pending[k] {
+                attempted = true;
+                self.failed[k] = switch(k, target).err().map(|e| e.code());
+                self.pending[k] = self.failed[k].is_some();
+            }
+        }
+        attempted
+    }
+
     fn message(&self) -> String {
         if self.read_failed {
             return "无法读取音频设备".into();
         }
         let mut messages = Vec::new();
         for (k, label) in ["输出", "麦克风"].into_iter().enumerate() {
-            if self.missing[k] {
-                messages.push(format!("{label}已离线，等待重新连接"));
-            } else if let Some(code) = self.failed[k] {
+            if let Some(code) = self.failed[k] {
                 messages.push(format!("{label}切换失败 · {code}"));
+            } else if self.pending[k] {
+                messages.push(format!("{label}已离线，等待重新连接"));
             }
         }
         messages.join(" / ")
@@ -114,12 +145,13 @@ struct App {
     quick: [usize; 2],
     apps: Vec<String>,
     check_ms: u32,
+    next_audio_check: Instant,
     double: bool,
     watch: Option<audio::Watch>,
 }
 impl App {
     fn new(host: HWND, cfg: Config) -> Self {
-        Self {
+        let mut app = Self {
             link: panel::Link::default(),
             host,
             win: null_mut(),
@@ -128,7 +160,7 @@ impl App {
             canvas: None,
             scale: 1.,
             cfg,
-            audio: Audio::read().unwrap_or_default(),
+            audio: Audio::default(),
             session: Session::default(),
             warning: String::new(),
             deadline: None,
@@ -140,9 +172,12 @@ impl App {
             quick: [0, 0],
             apps: vec![],
             check_ms: 5000,
+            next_audio_check: Instant::now(),
             double: false,
             watch: audio::Watch::new(host as usize).ok(),
-        }
+        };
+        app.refresh();
+        app
     }
     fn accent(&self) -> u32 {
         if !self.warning.is_empty() {
@@ -207,7 +242,7 @@ impl App {
     }
     fn schedule(&mut self) {
         self.cancel();
-        self.issues.missing = [false; 2];
+        self.issues.pending = [false; 2];
         self.issues.failed = [None; 2];
         self.warning = self.issues.message();
         if let Some(p) = self.session.requested(&self.cfg)
@@ -246,7 +281,7 @@ impl App {
         }
     }
     fn refresh(&mut self) {
-        match Audio::read() {
+        match Audio::read(&self.cfg.names) {
             Ok(a) => {
                 self.audio = a;
                 self.issues.read_failed = false;
@@ -259,22 +294,36 @@ impl App {
         }
         self.warning = self.issues.message();
     }
-    fn apply(&mut self, only_missing: bool) {
+    fn apply(&mut self, retry_only: bool) {
+        self.refresh();
+        if self.deadline.is_some() {
+            return;
+        }
         let Some(p) = self.session.requested(&self.cfg) else {
             return;
         };
-        self.refresh();
-        for (k, id) in p.ids.into_iter().enumerate() {
-            let Some(id) = id else { continue };
-            if only_missing && !self.issues.missing[k] {
-                continue;
-            }
-            self.issues.missing[k] = self.audio.find(k, &id).is_none();
-            if !self.issues.missing[k] {
-                self.issues.failed[k] = audio::switch(k, &id).err().map(|e| e.code());
-            }
+        if self
+            .issues
+            .route(&self.audio, p.ids, retry_only, audio::switch)
+        {
+            self.refresh();
+        } else {
+            self.warning = self.issues.message();
         }
-        self.refresh();
+    }
+    fn verify_audio(&mut self, now: Instant) {
+        // A registered callback doesn't guarantee a device-ready event after
+        // logon. Bound audio retries even when focus is polled every 300 ms.
+        if now < self.next_audio_check
+            || (self.watch.is_some() && !self.issues.pending.contains(&true))
+        {
+            return;
+        }
+        self.next_audio_check = now + Duration::from_secs(5);
+        if self.watch.is_none() {
+            self.watch = audio::Watch::new(self.host as usize).ok();
+        }
+        self.apply(true);
         self.update();
     }
     fn tick(&mut self, id: usize) {
@@ -294,23 +343,14 @@ impl App {
                 }
                 self.deadline = None;
                 self.apply(false);
+                self.update();
             }
             REFRESH => {
-                self.refresh();
-                if self.hardware && !self.link.is_panel() {
-                    self.hardware = false;
-                    if let Some(p) = self.session.requested(&self.cfg) {
-                        for (k, id) in p.ids.iter().enumerate() {
-                            if let Some(id) = id
-                                && self.audio.find(k, id).is_none()
-                            {
-                                self.issues.missing[k] = true;
-                            }
-                        }
-                        if self.deadline.is_none() && self.issues.missing.contains(&true) {
-                            self.apply(true);
-                        }
-                    }
+                if std::mem::take(&mut self.hardware) && !self.link.is_panel() {
+                    self.focus();
+                    self.apply(true);
+                } else {
+                    self.refresh();
                 }
                 if self.page == Page::Quick && !self.win.is_null() {
                     self.resize_popup();
@@ -325,15 +365,8 @@ impl App {
             }
             VERIFY => {
                 self.check_panel();
-                if self.watch.is_none() {
-                    self.watch = audio::Watch::new(self.host as usize).ok();
-                    self.refresh();
-                    if self.issues.missing.contains(&true) {
-                        self.apply(true);
-                    }
-                    self.update();
-                }
                 self.focus();
+                self.verify_audio(Instant::now());
                 self.timer(VERIFY, self.check_ms);
             }
             _ => {}
@@ -518,10 +551,10 @@ impl App {
                     return;
                 }
                 self.close();
+                self.issues.pending[k] = false;
                 match audio::switch(k, &id) {
                     Ok(()) => {
                         self.session.manual[k] = true;
-                        self.issues.missing[k] = false;
                         self.issues.failed[k] = None;
                     }
                     Err(e) => {

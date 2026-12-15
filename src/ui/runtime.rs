@@ -549,7 +549,18 @@ mod tests {
             app.cfg.desktop_device = Some("fake-speakers".into());
             app.cfg.rules[0].device = Some("fake-headphones".into());
             app.session.focus("cs2.exe".into());
+
+            // No AUDIO event: a pending device still gets a periodic check
+            // even if registration succeeded. Never retry on each focus poll.
+            app.issues.pending[0] = true;
+            let now = Instant::now();
+            app.verify_audio(now);
+            assert_eq!(app.accent(), RED);
+            assert_eq!(app.next_audio_check, now + Duration::from_secs(5));
+            app.verify_audio(now + Duration::from_millis(300));
+            assert_eq!(app.next_audio_check, now + Duration::from_secs(5));
             app.schedule();
+            assert_eq!(app.issues.pending, [false; 2]);
             let due = app.deadline.unwrap();
             app.observe(monitor::Foreground::Ignore);
             assert_eq!(app.deadline, Some(due));

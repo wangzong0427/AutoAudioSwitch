@@ -157,8 +157,8 @@ impl App {
         }
         let flags = (self.session.manual[0] as isize)
             | ((self.session.manual[1] as isize) << 1)
-            | ((self.issues.missing[0] as isize) << 2)
-            | ((self.issues.missing[1] as isize) << 3)
+            | ((self.issues.pending[0] as isize) << 2)
+            | ((self.issues.pending[1] as isize) << 3)
             | ((self.issues.read_failed as isize) << 4);
         let codes = self
             .issues
@@ -241,7 +241,7 @@ impl App {
                 }
                 _ => {
                     self.session.manual = [lp & 1 != 0, lp & 2 != 0];
-                    self.issues.missing = [lp & 4 != 0, lp & 8 != 0];
+                    self.issues.pending = [lp & 4 != 0, lp & 8 != 0];
                     self.issues.read_failed = lp & 16 != 0;
                     self.warning = self.issues.message();
                     self.update();
@@ -305,7 +305,7 @@ impl App {
                 };
                 if id.contains('\0')
                     || self.audio.find(k, id).is_none()
-                        && !Audio::read().is_ok_and(|a| a.find(k, id).is_some())
+                        && !Audio::read(&self.cfg.names).is_ok_and(|a| a.find(k, id).is_some())
                 {
                     return Some(0);
                 }
@@ -333,7 +333,7 @@ mod tests {
         app.panel_message(FAILED, owner as usize, code as isize);
         app.panel_message(STATE, owner as usize, 0b0101);
         assert_eq!(app.session.manual, [true, false]);
-        assert_eq!(app.issues.missing, [true, false]);
+        assert_eq!(app.issues.pending, [true, false]);
         assert_eq!(app.issues.failed[1].unwrap().0, error as i32);
         assert!(app.warning.contains("麦克风切换失败"));
         assert!(app.deadline.is_none());

@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use windows::{
     Win32::{
-        Foundation::PROPERTYKEY,
+        Foundation::{ERROR_NOT_FOUND, PROPERTYKEY},
         Media::Audio::*,
         System::Com::{StructuredStorage::*, *},
     },
@@ -16,6 +17,7 @@ pub struct Device {
 pub struct Audio {
     pub list: [Vec<Device>; 2],
     pub current: [String; 2],
+    replacements: [BTreeMap<String, String>; 2],
 }
 const FLOWS: [EDataFlow; 2] = [eRender, eCapture];
 const FRIENDLY: PROPERTYKEY = PROPERTYKEY {
@@ -44,29 +46,69 @@ fn default_id(api: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Result
 fn open() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }
 }
+
+// An unplugged or disabled endpoint still owns its ID. Only a removed endpoint
+// can be replaced, and only by a single exact name match in the same flow.
+fn replacements(
+    devices: &[Device],
+    names: &BTreeMap<String, String>,
+    removed: impl Fn(&str) -> bool,
+) -> BTreeMap<String, String> {
+    let mut result = BTreeMap::new();
+    for (id, name) in names {
+        if name.trim().is_empty() || devices.iter().any(|d| d.id == *id) {
+            continue;
+        }
+        let mut candidates = devices.iter().filter(|d| d.name == *name);
+        if let Some(device) = candidates.next()
+            && candidates.next().is_none()
+            && removed(id)
+        {
+            result.insert(id.clone(), device.id.clone());
+        }
+    }
+    result
+}
 impl Audio {
-    pub fn read() -> Result<Self> {
+    pub fn read(names: &BTreeMap<String, String>) -> Result<Self> {
         let api = open()?;
         let mut a = Self::default();
         unsafe {
             for (k, flow) in FLOWS.iter().copied().enumerate() {
                 a.current[k] = default_id(&api, flow, eConsole).unwrap_or_default();
                 let devices = api.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
-                for i in 0..devices.GetCount()? {
+                let count = devices.GetCount()?;
+                let mut names_complete = true;
+                for i in 0..count {
                     let Ok(d) = devices.Item(i) else { continue };
                     let Ok(id) = d.GetId().map(owned) else {
                         continue;
                     };
-                    let name = name(&d).unwrap_or_else(|_| id.clone());
+                    let name = name(&d).unwrap_or_default();
+                    let name = if name.trim().is_empty() {
+                        names_complete = false;
+                        id.clone()
+                    } else {
+                        name
+                    };
                     a.list[k].push(Device { id, name });
                 }
                 a.list[k].sort_by(|a, b| a.name.cmp(&b.name));
+                if names_complete && a.list[k].len() == count as usize {
+                    a.replacements[k] = replacements(&a.list[k], names, |id| {
+                        api.GetDevice(&HSTRING::from(id))
+                            .is_err_and(|e| e.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0))
+                    });
+                }
             }
         }
         Ok(a)
     }
     pub fn find(&self, k: usize, id: &str) -> Option<&Device> {
         self.list[k].iter().find(|d| d.id == id)
+    }
+    pub fn target_id<'a>(&'a self, k: usize, id: &'a str) -> &'a str {
+        self.replacements[k].get(id).map_or(id, String::as_str)
     }
     pub fn label(&self, k: usize) -> &str {
         self.find(k, &self.current[k])
@@ -191,6 +233,42 @@ impl Drop for Watch {
 mod tests {
     use super::*;
     #[test]
+    fn removed_device_requires_a_unique_exact_match_in_its_flow() {
+        let names = BTreeMap::from([("old".into(), "USB Mic".into())]);
+        let mut audio = Audio::default();
+        let devices = &mut audio.list[1];
+        devices.push(Device {
+            id: "new".into(),
+            name: "USB Mic".into(),
+        });
+        devices.push(Device {
+            id: "other".into(),
+            name: "USB Mic 2".into(),
+        });
+        assert!(replacements(devices, &names, |_| false).is_empty());
+        audio.replacements[1] = replacements(devices, &names, |_| true);
+        assert_eq!(audio.target_id(1, "old"), "new");
+        assert_eq!(audio.target_id(0, "old"), "old");
+        assert!(audio.find(1, "old").is_none());
+        audio.list[1][1].name = "USB Mic".into();
+        assert!(replacements(&audio.list[1], &names, |_| true).is_empty());
+    }
+    #[test]
+    fn saved_id_wins_even_if_device_was_renamed() {
+        let names = BTreeMap::from([("saved".into(), "Speakers".into())]);
+        let devices = [
+            Device {
+                id: "saved".into(),
+                name: "Renamed".into(),
+            },
+            Device {
+                id: "other".into(),
+                name: "Speakers".into(),
+            },
+        ];
+        assert!(replacements(&devices, &names, |_| panic!("ID is active")).is_empty());
+    }
+    #[test]
     fn skip_current_and_leave_communications_untouched() {
         use std::cell::RefCell;
         let endpoints = RefCell::new(["new".to_string(), "old".to_string(), "call".to_string()]);
@@ -217,7 +295,7 @@ mod tests {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
         }
-        let a = Audio::read().unwrap();
+        let a = Audio::read(&BTreeMap::new()).unwrap();
         for k in 0..2 {
             println!("{} devices: {}", a.list[k].len(), a.label(k));
             for d in &a.list[k] {
